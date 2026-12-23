@@ -3,7 +3,7 @@
 **A quiet, voice-first assistant for your Linux desktop.**  
 Tap a shortcut, talk naturally, and keep working. Freedive lives in a tiny glass orb at the bottom of the screen, opens into a streaming transcript when you need it, and gets out of the way when you click outside.
 
-![Freedive HUD over a minimal desktop](docs/screenshots/demo_poster.png)
+![Freedive HUD over a minimal desktop](docs/media/overview-poster.png)
 
 ## Demo
 
