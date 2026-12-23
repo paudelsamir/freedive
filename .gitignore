@@ -1,0 +1,45 @@
+# Private, local-only data — never publish these.
+/private/
+/private/*
+/private/**/.env
+/config.env
+/.env
+/.env.*
+/memory.md
+/history/
+/session.log
+/background.log
+*.log
+*.pid
+*.lock
+
+# Local Python environment / caches / build output
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local audio captures and scratch files
+*.wav
+*.pcm
+*.raw
+/tmp/
+/scratch/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.direnv/
+*.swp
+*~

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Freedive launcher — works from a repo checkout or through a symlink in ~/.local/bin.
+set -euo pipefail
+
+# Resolve symlinks to find the repository root.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$DIR/$SOURCE" ;;
+  esac
+done
+ROOT="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+PY="$ROOT/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+  PY="${PYTHON:-python3}"
+fi
+exec "$PY" "$ROOT/app.py" "$@"

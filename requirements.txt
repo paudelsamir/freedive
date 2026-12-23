@@ -1,0 +1,3 @@
+# Python dependencies for the app process (the HUD uses the system Python + GTK4).
+google-genai>=1.0
+evdev>=0.4

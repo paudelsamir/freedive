@@ -1,0 +1,15 @@
+# Freedive HUD customization.
+# Copy to ~/.config/freedive/overlay.toml. Changes apply live within a second.
+
+# Expanded glass card size, in logical pixels.
+width = 610
+height = 118
+
+# Glass background opacity: 0.55 (very transparent) to 1.0 (solid).
+opacity = 0.96
+
+# Animation speed multiplier: 0.2 (very slow) to 2.0 (lively).
+motion = 1.0
+
+# Optional accent override. Leave commented out to follow the Omarchy theme.
+# accent = "#6ec6d8"
