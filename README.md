@@ -7,9 +7,11 @@ Tap a shortcut, talk naturally, and keep working. Freedive lives in a tiny glass
 
 ## Demo
 
-[Watch the 10-second clip](docs/media/demo.mp4) (MP4, 860×246, silent).
+[Watch the full overview](docs/media/overview.mp4) (62s, full screen) — shows the full flow: listening, dictation, screen annotation, commands, clipboard, memory, pause/resume, collapse, and stop.
 
 ![Freedive 10 second demo](docs/media/demo.gif)
+
+_Short silent clip:_ [`docs/media/demo.mp4`](docs/media/demo.mp4)
 
 ## Why Freedive
 
