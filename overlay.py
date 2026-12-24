@@ -10,10 +10,17 @@ it newline-delimited JSON on stdin:
   {"type":"annotation","x":400,"y":300,"label":"Save button"}
 
 Visual design:
-  * Collapsed by default: a small circular glass orb at bottom-center that
-    reacts to your mic and Gemini's voice.
-  * Click the orb to morph it open into the full chat card (live transcript,
-    status, and an on-screen stop button). Click the orb again to collapse.
+  * Collapsed by default: a compact, softly squared black voice pill at
+    bottom-center with a dot-matrix voice waveform. The dots stay calm at
+    idle and bloom easily when your voice or Gemini's voice is present.
+  * Click the pill to unfold it into a small poster-like art card: a striped
+    sunset, drifting contour-wave ridges, stars and grain. The poster reacts
+    strongly to whoever is talking (pulsing sun, glowing stars, lift and
+    ripple in the ridges), with the live transcript and squared pause/stop
+    stamps on top. The voice pill and status tag are hidden while open;
+    clicking outside the card collapses it again.
+  * Subtle synthesized UI sounds play when the pill opens or closes, when the
+    session starts or stops, and when paused or resumed.
   * Colors follow the current Omarchy theme (colors.toml), reloading live when
     the theme changes.
   * Annotations draw a temporary glowing ring + label on the focused monitor.
@@ -33,6 +40,11 @@ import threading
 import time
 import tomllib
 from pathlib import Path
+
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
+import chimes  # noqa: E402 - local helper beside this script
 
 # gtk4-layer-shell must be loaded before libwayland-client for the protocol to
 # bind. Re-exec once with it preloaded so `python3 overlay.py` just works.
@@ -64,10 +76,8 @@ DEFAULT_HEIGHT = 118.0
 CARD_MARGIN_X = 14.0
 CARD_MARGIN_TOP = 14.0
 CARD_MARGIN_BOTTOM = 16.0
-CARD_RADIUS = 30.0
-ORB_RAIL_X = 52.0
-TEXT_LEFT_REL = 104.0
-TEXT_RIGHT_PAD = 20.0
+CARD_RADIUS = 24.0
+TEXT_LEFT_REL = 34.0
 USER_TOP_REL = 13.0
 GEMINI_TOP_REL = 39.0
 CONTROL_TOP_REL = 25.0
@@ -149,7 +159,15 @@ def ease_out_cubic(t):
     return 1.0 - (1.0 - t) ** 3
 
 
+def smoothstep(edge0, edge1, x):
+    if edge1 <= edge0:
+        return 0.0 if x < edge0 else 1.0
+    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
 DEBUG = bool(os.environ.get("FREEDIVE_OVERLAY_DEBUG") or os.environ.get("GEMINI_OVERLAY_DEBUG"))
+SOUND_SILENT = os.environ.get("FREEDIVE_OVERLAY_SILENT", "").lower() not in ("", "0", "false", "no")
 
 
 def dbg(*args):
@@ -217,6 +235,7 @@ def load_overlay_config(path):
         "motion": _clamp_float(raw.get("motion", 1.0), 1.0, 0.2, 2.0),
         "width": _clamp_float(raw.get("width", DEFAULT_WIDTH), DEFAULT_WIDTH, 430.0, 880.0),
         "height": _clamp_float(raw.get("height", DEFAULT_HEIGHT), DEFAULT_HEIGHT, 96.0, 176.0),
+        "sound": bool(raw.get("sound", True)),
     }
 
 
@@ -516,6 +535,10 @@ class VoiceOverlay:
         self.target_out = 0.0
         self.mic = 0.0
         self.out = 0.0
+        # Gated, slower-moving levels just for the dot-matrix artwork, so
+        # background noise doesn't make the pill twitch.
+        self.disp_mic = 0.0
+        self.disp_out = 0.0
         self.last_level = time.monotonic()
         self.t = 0.0
         self.last_frame = 0
@@ -525,8 +548,10 @@ class VoiceOverlay:
         self.paused = False
         self.spin_phase = 0.0
         self.ripple_phase = 0.0
+        self.ridge_phase = 0.0
         self.bar_phase = 0.0
         self.wave_phase = 0.0
+        self.dot_phase = 0.0
         self.work_phase = 0.0
         self.breath_phase = 0.0
         self.orb_hover = 0.0
@@ -534,8 +559,9 @@ class VoiceOverlay:
         self._color_ready = False
         self.cur_color = (220.0, 220.0, 220.0)
         self._last_size = (0, 0)
+        self._grain_buf, self.grain = self._make_grain()
 
-        # Collapsed circle by default; click to morph open into the chat card.
+        # Collapsed pill by default; click to unfold into the illustrated card.
         self.expanded_target = False
         self.expand = 0.0
         self.surface = None
@@ -592,6 +618,30 @@ class VoiceOverlay:
         else:
             threading.Thread(target=self.read_stdin, daemon=True).start()
 
+    def _make_grain(self):
+        """Small tiled print-grain speckle pattern for the open art card."""
+        rng = __import__("random").Random(1977)
+        size = 144
+        buf = bytearray(size * size * 4)
+        for _ in range(2700):
+            x = rng.randrange(size)
+            y = rng.randrange(size)
+            i = (y * size + x) * 4
+            if rng.random() < 0.60:
+                a = rng.randrange(3, 14)
+                buf[i : i + 4] = bytes((a, a, a, a))
+            else:
+                a = rng.randrange(4, 14)
+                buf[i : i + 4] = bytes((0, 0, 0, a))
+        surface = cairo.ImageSurface.create_for_data(
+            buf, cairo.FORMAT_ARGB32, size, size, size * 4
+        )
+        surface.mark_dirty()
+        pattern = cairo.SurfacePattern(surface)
+        pattern.set_extend(cairo.EXTEND_REPEAT)
+        pattern.set_filter(cairo.FILTER_BILINEAR)
+        return buf, pattern
+
     def _theme_mtime(self):
         try:
             return self.theme_path.stat().st_mtime_ns
@@ -616,20 +666,16 @@ class VoiceOverlay:
         self.win_w = self.card_w + 2.0 * self.mx
         self.win_h = self.card_h + self.my + self.mb
         self.card_radius = CARD_RADIUS
-        # The collapsed glass button and inner orb stay compact; a smaller
-        # collapsed button leaves more of the desktop clear around the HUD.
-        self.collapsed_r = max(22.0, min(28.0, self.card_h * 0.24))
+        self.sound_enabled = bool(cfg.get("sound", True)) and not SOUND_SILENT
+        # Collapsed state is a compact, softly squared black "voice pill" with
+        # a dot-matrix waveform. Clicking it unfolds into the art card.
+        self.collapsed_h = max(23.0, min(32.0, self.card_h * 0.25))
+        self.collapsed_w = self.collapsed_h * 3.35
+        self.collapsed_radius = max(8.0, min(10.5, self.collapsed_h * 0.32))
         self.collapsed_center = (
             self.win_w / 2.0,
-            self.my + self.card_h - self.collapsed_r,
+            self.my + self.card_h - self.collapsed_h / 2.0,
         )
-        self.collapsed_orb_r = max(10.0, min(12.5, self.card_h * 0.105))
-        # Larger, easier-to-read orb inside the open chat card.
-        self.orb_visual_r = max(17.0, min(20.0, self.card_h * 0.17))
-        self.orb_r = lerp(self.collapsed_orb_r, self.orb_visual_r, self.expand)
-        self.orb_rel_x = ORB_RAIL_X
-        self.orb_rel_y = self.card_h * 0.40
-        self.orb_expanded = (self.mx + self.orb_rel_x, self.my + self.orb_rel_y)
         self.pause_center = (
             self.mx + self.card_w - PAUSE_FROM_RIGHT,
             self.my + CONTROL_TOP_REL,
@@ -639,7 +685,9 @@ class VoiceOverlay:
             self.my + CONTROL_TOP_REL,
         )
         self.text_left = self.mx + TEXT_LEFT_REL
-        self.text_right = self.mx + self.card_w - TEXT_RIGHT_PAD
+        # Keep the right side clear for the poster sun and the control stamps.
+        self.art_reserve = max(82.0, self.card_h * 0.50)
+        self.text_right = self.mx + self.card_w - self.art_reserve - 18.0
         self.card = (self.mx, self.my, self.card_w, self.card_h)
         self.palette = load_palette(self.theme_path, self.overlay_cfg)
         if not hasattr(self, "annotation"):
@@ -698,35 +746,32 @@ class VoiceOverlay:
         if self.surface is None:
             return
         if self.expanded_target:
-            # Only the orb, pause and stop buttons take pointer input; the
-            # glass card itself stays click-through so the app behind works.
-            ox, oy = self.orb_expanded
-            half = 36.0
+            # Only the pause and stop stamps take pointer input; the art card
+            # itself stays click-through, and an outside click collapses it.
+            radius = 15.0
+            bx, by = self.pause_center
             region = cairo.Region(
                 cairo.RectangleInt(
-                    int(ox - half), int(oy - half), int(half * 2), int(half * 2)
+                    int(bx - radius), int(by - radius),
+                    int(radius * 2), int(radius * 2),
                 )
             )
-            for (bx, by), radius in (
-                (self.pause_center, 15.0),
-                (self.stop_center, 15.0),
-            ):
-                region.union(
-                    cairo.Region(
-                        cairo.RectangleInt(
-                            int(bx - radius),
-                            int(by - radius),
-                            int(radius * 2),
-                            int(radius * 2),
-                        )
+            bx, by = self.stop_center
+            region.union(
+                cairo.Region(
+                    cairo.RectangleInt(
+                        int(bx - radius), int(by - radius),
+                        int(radius * 2), int(radius * 2),
                     )
                 )
+            )
         else:
             cx, cy = self.collapsed_center
-            half = self.collapsed_r + 4.0
+            hw = self.collapsed_w / 2.0 + 4.0
+            hh = self.collapsed_h / 2.0 + 4.0
             region = cairo.Region(
                 cairo.RectangleInt(
-                    int(cx - half), int(cy - half), int(half * 2), int(half * 2)
+                    int(cx - hw), int(cy - hh), int(hw * 2), int(hh * 2)
                 )
             )
         with contextlib.suppress(Exception):
@@ -789,8 +834,8 @@ class VoiceOverlay:
         if mw <= 10 or mh <= 10:
             return
         region = cairo.Region(cairo.RectangleInt(0, 0, mw, mh))
-        # Leave the glass card itself out of the catcher's input region so its
-        # body stays click-through; every other pixel dismisses the card.
+        # Leave the art card itself out of the catcher's input region so it
+        # stays click-through; every other pixel dismisses the card.
         card_x = (mw - self.win_w) / 2.0 + self.mx
         card_y = mh - 22.0 - self.win_h + self.my
         c0x = max(0, int(math.floor(card_x)))
@@ -808,6 +853,7 @@ class VoiceOverlay:
         if self.expanded_target and not self.leaving:
             dbg("outside click", round(x, 1), round(y, 1))
             self.set_expanded(False)
+            chimes.play("close", self.sound_enabled)
 
     def set_expanded(self, expanded):
         if expanded == self.expanded_target:
@@ -826,11 +872,12 @@ class VoiceOverlay:
         self.update_input_region()
         self.area.queue_draw()
 
-    def orb_center(self):
-        e = self.expand
-        c = self.collapsed_center
-        x = self.orb_expanded
-        return (lerp(c[0], x[0], e), lerp(c[1], x[1], e))
+    def in_collapsed_pill(self, x, y):
+        cx, cy = self.collapsed_center
+        return (
+            abs(x - cx) <= self.collapsed_w / 2.0 + 4.0
+            and abs(y - cy) <= self.collapsed_h / 2.0 + 4.0
+        )
 
     def stop_hit(self, x, y):
         return math.hypot(x - self.stop_center[0], y - self.stop_center[1]) <= CONTROL_RADIUS + 1.5
@@ -843,9 +890,9 @@ class VoiceOverlay:
         if self.leaving:
             return
         if not self.expanded_target:
-            cx, cy = self.collapsed_center
-            if math.hypot(x - cx, y - cy) <= self.collapsed_r + 4.0:
+            if self.in_collapsed_pill(x, y):
                 self.set_expanded(True)
+                chimes.play("open", self.sound_enabled)
             return
         if self.stop_hit(x, y):
             self.stop_session()
@@ -853,12 +900,10 @@ class VoiceOverlay:
         if self.pause_hit(x, y):
             self.toggle_pause()
             return
-        ox, oy = self.orb_center()
-        if math.hypot(x - ox, y - oy) <= 34.0:
-            self.set_expanded(False)
 
     def stop_session(self):
         dbg("stop_session")
+        chimes.play("close", self.sound_enabled)
         if self.demo:
             self.begin_close()
             return
@@ -873,14 +918,17 @@ class VoiceOverlay:
             self.target_mic = 0.0
             self.target_out = 0.0
         self.area.queue_draw()
+        if self.demo:
+            chimes.play("pause" if self.paused else "resume", self.sound_enabled)
         if not self.demo:
             with contextlib.suppress(Exception):
                 os.kill(os.getppid(), signal.SIGUSR1)
 
     def on_motion(self, _controller, x, y):
         self.mouse = (x, y)
-        ox, oy = self.orb_center()
-        hover_orb = math.hypot(x - ox, y - oy) <= (34.0 if self.expanded_target else self.collapsed_r + 3.0)
+        hover_orb = (
+            self.in_collapsed_pill(x, y) if not self.expanded_target else False
+        )
         hover_pause = self.expanded_target and self.pause_hit(x, y)
         hover_stop = self.expanded_target and self.stop_hit(x, y)
         if (
@@ -985,9 +1033,9 @@ class VoiceOverlay:
             return "connecting"
         if self.state == "working":
             return "working"
-        if self.out > 0.035:
+        if self.out > 0.024:
             return "speaking"
-        if self.mic > 0.035:
+        if self.mic > 0.048:
             return "hearing"
         if self.user_text and not self.gemini_text:
             return "working"  # thinking, waiting for the answer
@@ -1024,17 +1072,31 @@ class VoiceOverlay:
             # Gentle attack and a slower release so the orb never twitches.
             rate = 10.0 if target > cur else 5.5
             setattr(self, attr, cur + (target - cur) * (1.0 - math.exp(-dt * rate)))
-        # Advance animation phases cumulatively (never multiply absolute time
-        # by a changing speed; that made the old orb jump as volume changed).
-        mic_e = min(1.0, self.mic * 1.1)
-        out_e = min(1.0, self.out * 1.15)
+        # Display levels: sensitive enough that a soft voice or Gemini's reply
+        # visibly lights up both the pill and the poster, while idle room tone
+        # stays calm.
+        def _gate(v):
+            g = max(0.0, (min(1.0, v) - 0.022) / 0.50)
+            return min(1.0, (g ** 0.76) * 1.18)
+
+        for attr, target, attack, release in (
+            ("disp_mic", _gate(self.mic), 11.0, 3.4),
+            ("disp_out", _gate(self.out), 9.5, 3.0),
+        ):
+            cur = getattr(self, attr)
+            rate = attack if target > cur else release
+            setattr(self, attr, cur + (target - cur) * (1.0 - math.exp(-dt * rate)))
+        mic_e = min(1.0, self.disp_mic)
+        out_e = min(1.0, self.disp_out)
         energy = max(mic_e, out_e)
         motion = self.motion
         self.breath_phase += dt * 1.05 * motion
-        self.spin_phase += dt * (0.22 + 0.10 * energy) * motion
-        self.ripple_phase += dt * (0.20 + 0.10 * max(mic_e, out_e)) * motion
+        self.spin_phase += dt * (0.22 + 0.28 * energy) * motion
+        self.ripple_phase += dt * (0.35 + 1.35 * energy) * motion
+        self.ridge_phase += dt * (0.80 + 2.40 * energy) * motion
         self.bar_phase += dt * (2.2 + 4.2 * mic_e) * motion
         self.wave_phase += dt * (1.5 + 2.0 * out_e) * motion
+        self.dot_phase += dt * (0.85 + 1.75 * energy) * motion
         self.work_phase += dt * (1.15 + 0.35 * energy) * motion
         # State-driven hue and design, blended smoothly so switching between
         # listening / hearing / speaking / working never flashes.
@@ -1050,7 +1112,7 @@ class VoiceOverlay:
                 for i in range(3)
             )
         self.orb_hover += ((1.0 if self.hover_orb else 0.0) - self.orb_hover) * (
-            1.0 - math.exp(-dt * 14.0)
+            1.0 - math.exp(-dt * 9.0)
         )
         # Smoothly stream transcript characters with eased velocity so chunks
         # never snap or race; the displayed reveal rate is continuous.
@@ -1084,7 +1146,6 @@ class VoiceOverlay:
         self.expand += (target_expand - self.expand) * (1.0 - math.exp(-dt * 13.0))
         if abs(target_expand - self.expand) < 0.002:
             self.expand = target_expand
-        self.orb_r = lerp(self.collapsed_orb_r, self.orb_visual_r, self.expand)
         if self.leaving:
             self.reveal = max(0.0, self.reveal - dt / 0.22)
             if self.reveal <= 0.001:
@@ -1113,20 +1174,29 @@ class VoiceOverlay:
         geom = self.card_geometry(e)
         pal = self.palette
 
-        out_energy = min(1.0, self.out * 1.15)
-        mic_energy = min(1.0, self.mic * 1.1)
+        out_energy = min(1.0, self.disp_out)
+        mic_energy = min(1.0, self.disp_mic)
         energy = max(out_energy, mic_energy)
         base = self.cur_color
-        a1 = mix(base, (255, 255, 255), 0.05 + 0.09 * energy)
-        a2 = mix(base, pal["bg"], 0.32 - 0.10 * energy)
+        a1 = mix(base, (255, 255, 255), 0.06 + 0.10 * energy)
+        a2 = mix(base, pal["bg"], 0.28 - 0.08 * energy)
         cr.push_group()
-        self.paint_card(cr, geom, a1, a2, energy)
-        # Content clipped to the morphing glass shape.
-        x, y, w, h, rad, ox, oy = geom
+        self.paint_card(cr, geom, a1, a2, energy, mic_energy, out_energy)
+        # Content clipped to the morphing shape.
+        x, y, w, h, rad, px, py, pw, ph = geom
         cr.save()
         rounded_rect(cr, x, y, w, h, rad)
         cr.clip()
-        self.paint_orb(cr, ox, oy, base, energy, out_energy, mic_energy)
+        # The voice pill dissolves into the art as the card opens; it only
+        # belongs to the collapsed state.
+        pill_alpha = 1.0 - smoothstep(0.08, 0.52, e)
+        if pill_alpha > 0.001:
+            cr.push_group()
+            self.paint_voice_pill(
+                cr, px, py, pw, ph, e, base, energy, out_energy, mic_energy
+            )
+            cr.pop_group_to_source()
+            cr.paint_with_alpha(pill_alpha)
         text_alpha = max(0.0, min(1.0, (e - 0.42) / 0.45))
         if text_alpha > 0.0:
             cr.push_group()
@@ -1141,238 +1211,667 @@ class VoiceOverlay:
     def card_geometry(self, e):
         ex, ey, ew, eh = self.card
         cx, cy = self.collapsed_center
-        r = self.collapsed_r
-        x = lerp(cx - r, ex, e)
-        y = lerp(cy - r, ey, e)
-        w = lerp(r * 2.0, ew, e)
-        h = lerp(r * 2.0, eh, e)
-        rad = lerp(r, self.card_radius, e)
-        ox = lerp(cx, self.orb_expanded[0], e)
-        oy = lerp(cy, self.orb_expanded[1], e)
-        return (x, y, w, h, rad, ox, oy)
+        cw, ch = self.collapsed_w, self.collapsed_h
+        x = lerp(cx - cw / 2.0, ex, e)
+        y = lerp(cy - ch / 2.0, ey, e)
+        w = lerp(cw, ew, e)
+        h = lerp(ch, eh, e)
+        rad = lerp(self.collapsed_radius, self.card_radius, e)
+        # The pill stays centered while it dissolves; it never travels into
+        # the open card.
+        px, py = cx, cy
+        pw, ph = cw, ch
+        return (x, y, w, h, rad, px, py, pw, ph)
 
-    def paint_card(self, cr, geom, a1, a2, energy):
-        x, y, w, h, rad, ox, oy = geom
+    def _paint_ridge(
+        self, cr, x, y, w, h, base, amp, freq, phase, drift,
+        top_color, bottom_color, top_alpha, bottom_alpha,
+        line_color=None, line_alpha=0.0, echoes=(),
+    ):
+        """One layered contour-wave ridge for the art card backdrop."""
+        bottom = y + h + 3.0
+        steps = 64
+
+        def trace(closed):
+            cr.new_path()
+            first = True
+            for i in range(steps + 1):
+                u = i / steps
+                px = x - 14.0 + (w + 28.0) * u
+                py = (
+                    y + h * base
+                    + amp * math.sin(freq * 2.0 * math.pi * u + phase + drift)
+                    + amp * 0.36 * math.sin(freq * 2.31 * 2.0 * math.pi * u - 0.6 * phase + drift * 1.37)
+                    + amp * 0.15 * math.sin(freq * 4.20 * 2.0 * math.pi * u + 1.7 * phase - drift * 0.8)
+                )
+                if first:
+                    cr.move_to(px, py)
+                    first = False
+                else:
+                    cr.line_to(px, py)
+            if closed:
+                cr.line_to(x + w + 14.0, bottom)
+                cr.line_to(x - 14.0, bottom)
+                cr.close_path()
+
+        trace(True)
+        grad = cairo.LinearGradient(0.0, y + h * base - amp, 0.0, bottom)
+        grad.add_color_stop_rgba(
+            0.0, top_color[0] / 255.0, top_color[1] / 255.0, top_color[2] / 255.0, top_alpha
+        )
+        grad.add_color_stop_rgba(
+            1.0, bottom_color[0] / 255.0, bottom_color[1] / 255.0, bottom_color[2] / 255.0, bottom_alpha
+        )
+        cr.set_source(grad)
+        cr.fill()
+
+        if line_color is None or line_alpha <= 0.0:
+            return
+        for dy, alpha_mul, line_w in ((0.0, 1.0, 1.05),) + tuple(echoes):
+            cr.save()
+            if dy:
+                cr.translate(0.0, dy)
+            trace(False)
+            rgba(cr, line_color, line_alpha * alpha_mul)
+            cr.set_line_width(line_w)
+            cr.stroke()
+            cr.restore()
+
+    def paint_card(self, cr, geom, a1, a2, energy, mic_energy=0.0, out_energy=0.0):
+        x, y, w, h, rad, px, py, pw, ph = geom
+        e = smoothstep(0.0, 1.0, self.expand)
         pal = self.palette
         light = pal["is_light"]
+        accent = pal["accent"]
+        gold = pal["yellow"]
+        magenta = pal["magenta"]
+        cyan = pal["cyan"]
+        cyan_hi = pal["cyan_hi"]
+        voice = self.cur_color
 
-        # Soft drop shadow below the glass.
-        shadow_alphas = (0.12, 0.06, 0.03) if light else (0.24, 0.13, 0.06)
-        for i, alpha in enumerate(shadow_alphas):
+        energy = max(0.0, min(1.0, float(energy)))
+        # Lift soft levels so even quiet speech makes the print come alive.
+        art_e = energy ** 0.60
+        beat = 0.5 + 0.5 * math.sin(self.t * (2.8 + 2.6 * art_e))
+        pulse = 0.35 + 0.65 * beat
+
+        # Soft drop shadow under the floating surface (lighter on the pill).
+        card_shadow = (0.17, 0.10, 0.055, 0.025) if light else (0.32, 0.20, 0.11, 0.055)
+        pill_shadow = (0.22, 0.11, 0.05, 0.02)
+        for i in range(4):
+            alpha = lerp(pill_shadow[i], card_shadow[i], e)
+            spread = i * (1.4 + 1.8 * e)
+            drop = (2.5 + i * 3.6) * (0.45 + 0.55 * e)
             rounded_rect(
-                cr, x - i * 2.0, y + 3.0 + i * 3.0, w + i * 4.0, h + i * 2.0, rad + i * 2.0
+                cr, x - spread, y - spread * 0.35 + drop,
+                w + spread * 2.0, h + spread * 2.0, rad + spread
             )
             rgba(cr, (0, 0, 0), alpha)
             cr.fill()
 
-        # Glass body.
-        rounded_rect(cr, x, y, w, h, rad)
-        grad = cairo.LinearGradient(0, y, 0, y + h)
-        top, mid, bottom = pal["card_top"], pal["card_mid"], pal["card_bottom"]
-        body_alpha = 0.94 if light else 0.965
+        # Body: deep black squarish pill at rest; as it opens it becomes a
+        # rich little print with a sunset, contour waves, stars and grain.
+        ink = mix(pal["bg_deep"], (6, 7, 15), 0.72 if light else 0.40)
+        art_top = mix(ink, mix(accent, voice, 0.30 * art_e), 0.13 + 0.05 * art_e)
+        art_mid = mix(ink, pal["bg"], 0.10)
+        art_bot = mix(ink, mix(pal["bg"], accent, 0.22), 0.32)
+        body_alpha = 0.94
         if pal.get("card_opacity") is not None:
             body_alpha = float(pal["card_opacity"])
-        grad.add_color_stop_rgba(0.0, top[0] / 255, top[1] / 255, top[2] / 255, body_alpha)
-        grad.add_color_stop_rgba(0.55, mid[0] / 255, mid[1] / 255, mid[2] / 255, body_alpha)
-        grad.add_color_stop_rgba(1.0, bottom[0] / 255, bottom[1] / 255, bottom[2] / 255, max(body_alpha, min(1.0, body_alpha + 0.01)))
+        body_alpha = max(0.72, min(1.0, body_alpha))
+
+        pill_top, pill_mid, pill_bot = (21, 21, 25), (11, 11, 15), (6, 6, 9)
+        top = mix(pill_top, art_top, e)
+        mid = mix(pill_mid, art_mid, e)
+        bottom = mix(pill_bot, art_bot, e)
+        alpha = lerp(0.975, body_alpha, e)
+        grad = cairo.LinearGradient(0, y, 0, y + h)
+        grad.add_color_stop_rgba(0.0, top[0] / 255, top[1] / 255, top[2] / 255, alpha)
+        grad.add_color_stop_rgba(0.52, mid[0] / 255, mid[1] / 255, mid[2] / 255, alpha)
+        grad.add_color_stop_rgba(1.0, bottom[0] / 255, bottom[1] / 255, bottom[2] / 255, min(1.0, alpha + 0.03))
+        rounded_rect(cr, x, y, w, h, rad)
         cr.set_source(grad)
         cr.fill()
 
-        # Inner theme-colored aurora washes (clipped to shape).
+        if e <= 0.01:
+            return
+
         cr.save()
         rounded_rect(cr, x, y, w, h, rad)
         cr.clip()
-        for cx, cy0, radius, color, alpha in (
-            (ox, oy, 140.0, a1, 0.10 + 0.07 * energy),
-            (x + w * 0.36, y + h / 2.0, max(40.0, w * 0.27), a2, 0.025),
-            (x + w - 70.0, y + h, 140.0, a2, 0.03),
-        ):
-            radg = cairo.RadialGradient(cx, cy0, 0, cx, cy0, radius)
-            radg.add_color_stop_rgba(0.0, color[0] / 255, color[1] / 255, color[2] / 255, alpha)
-            radg.add_color_stop_rgba(1.0, color[0] / 255, color[1] / 255, color[2] / 255, 0.0)
-            cr.set_source(radg)
-            cr.rectangle(x, y, w, h)
-            cr.fill()
-        sheen = cairo.LinearGradient(0, y, 0, y + h * 0.55)
-        sheen_alpha = 0.22 if light else 0.06
-        sheen.add_color_stop_rgba(0.0, 1, 1, 1, sheen_alpha)
-        sheen.add_color_stop_rgba(1.0, 1, 1, 1, 0.0)
-        cr.set_source(sheen)
-        cr.rectangle(x, y, w, h * 0.55)
+
+        # Warm wash from the top-left, tinted by whoever is speaking.
+        wash_c = mix(accent, voice, 0.45 * art_e)
+        wash = cairo.RadialGradient(
+            x + w * 0.08, y + h * 0.06, 0.0,
+            x + w * 0.08, y + h * 0.06, max(w * 0.55, h * 2.7),
+        )
+        wash.add_color_stop_rgba(
+            0.0, wash_c[0] / 255, wash_c[1] / 255, wash_c[2] / 255,
+            (0.20 + 0.16 * art_e) * e,
+        )
+        wash.add_color_stop_rgba(
+            0.55, magenta[0] / 255, magenta[1] / 255, magenta[2] / 255,
+            (0.055 + 0.07 * art_e) * e,
+        )
+        wash.add_color_stop_rgba(1.0, ink[0] / 255, ink[1] / 255, ink[2] / 255, 0.0)
+        cr.set_source(wash)
+        cr.rectangle(x, y, w, h)
         cr.fill()
+
+        # ---- Poster sun on the right edge -------------------------------- #
+        sun_x = x + w - h * 0.335
+        sun_y = y + h * 0.40
+        sun_r = h * 0.40 * (1.0 + 0.10 * art_e * (0.55 + 0.45 * pulse))
+
+        halo_r = sun_r * (2.15 + 0.95 * art_e)
+        halo = cairo.RadialGradient(sun_x, sun_y, sun_r * 0.30, sun_x, sun_y, halo_r)
+        halo_c0 = mix(gold, (255, 252, 240), 0.20 + 0.20 * art_e)
+        halo_c1 = mix(mix(accent, gold, 0.20), voice, 0.58 * art_e)
+        halo.add_color_stop_rgba(
+            0.0, halo_c0[0] / 255, halo_c0[1] / 255, halo_c0[2] / 255,
+            (0.32 + 0.38 * art_e) * e,
+        )
+        halo.add_color_stop_rgba(
+            0.46, halo_c1[0] / 255, halo_c1[1] / 255, halo_c1[2] / 255,
+            (0.14 + 0.40 * art_e) * e,
+        )
+        halo.add_color_stop_rgba(
+            1.0, voice[0] / 255, voice[1] / 255, voice[2] / 255, 0.0
+        )
+        cr.set_source(halo)
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+
+        sun = cairo.RadialGradient(
+            sun_x - sun_r * 0.32, sun_y - sun_r * 0.38, sun_r * 0.06,
+            sun_x, sun_y, sun_r * 1.12
+        )
+        sun_c0 = mix(mix(gold, (255, 250, 235), 0.38), (255, 253, 244), 0.34 * art_e * pulse)
+        sun_c1 = mix(mix(gold, accent, 0.50), (255, 236, 214), 0.18 * art_e)
+        sun_c2 = mix(mix(accent, magenta, 0.38), voice, 0.34 * art_e)
+        sun.add_color_stop_rgba(0.0, sun_c0[0] / 255, sun_c0[1] / 255, sun_c0[2] / 255, 0.99 * e)
+        sun.add_color_stop_rgba(0.40, sun_c1[0] / 255, sun_c1[1] / 255, sun_c1[2] / 255, 0.985 * e)
+        sun.add_color_stop_rgba(0.78, sun_c2[0] / 255, sun_c2[1] / 255, sun_c2[2] / 255, 0.97 * e)
+        sun.add_color_stop_rgba(1.0, magenta[0] / 255 * 0.72, magenta[1] / 255 * 0.62, magenta[2] / 255 * 0.66, 0.94 * e)
+        cr.save()
+        cr.arc(sun_x, sun_y, sun_r, 0.0, 2.0 * math.pi)
+        cr.set_source(sun)
+        cr.fill_preserve()
+        cr.clip()
+        # Retro sun-cut stripes growing thicker toward the horizon.
+        for frac, thick in ((0.11, 0.014), (0.31, 0.022), (0.51, 0.033), (0.71, 0.046), (0.89, 0.060)):
+            cr.rectangle(sun_x - sun_r - 2.0, sun_y + sun_r * frac, sun_r * 2.0 + 4.0, max(1.2, h * thick))
+            rgba(cr, ink, 0.92)
+            cr.fill()
+        cr.restore()
+
+        # Orbital ring slicing around the sun; it lifts and brightens with voice.
+        ring_c = mix(mix(gold, (255, 250, 235), 0.30), voice, 0.45 * art_e)
+        cr.save()
+        cr.translate(sun_x, sun_y - h * 0.012)
+        cr.rotate(-0.34)
+        cr.scale(1.64, 0.45)
+        cr.arc(0.0, 0.0, sun_r + 7.0 + 4.5 * art_e, 0.0, 2.0 * math.pi)
+        rgba(cr, ring_c, (0.34 + 0.44 * art_e) * e)
+        cr.set_line_width(1.25 + 0.55 * art_e)
+        cr.stroke()
+        cr.restore()
+
+        # Ripple echoes bloom outward from the sun while either side talks.
+        if art_e > 0.012:
+            ripple_c = mix(voice, (255, 250, 240), 0.30)
+            for k in range(3):
+                phase = (self.ripple_phase * 0.62 + k / 3.0) % 1.0
+                rr = sun_r * (1.12 + 1.32 * phase + 0.18 * art_e)
+                fade = ((1.0 - phase) ** 1.7) * (0.05 + 0.58 * art_e) * e
+                if fade <= 0.004:
+                    continue
+                cr.save()
+                cr.translate(sun_x, sun_y - h * 0.012)
+                cr.rotate(-0.34)
+                cr.scale(1.64, 0.45)
+                cr.arc(0.0, 0.0, rr, 0.0, 2.0 * math.pi)
+                rgba(cr, ripple_c, fade)
+                cr.set_line_width(0.8 + 1.3 * art_e)
+                cr.stroke()
+                cr.restore()
+
+        # ---- Stars tucked around the edges ------------------------------- #
+        warm_star = mix(gold, (255, 248, 235), 0.55)
+        stars = (
+            (0.030, 0.17, 0.72), (0.128, 0.11, 0.55), (0.148, 0.40, 0.62),
+            (0.020, 0.62, 0.55), (0.075, 0.88, 0.70), (0.094, 0.25, 0.42),
+            (0.742, 0.095, 0.55), (0.905, 0.085, 0.70), (0.622, 0.20, 0.45),
+            (0.965, 0.58, 0.52), (0.845, 0.14, 0.48), (0.960, 0.25, 0.40),
+        )
+        for i, (u, v, size) in enumerate(stars):
+            sx = x + w * u
+            sy = y + h * v
+            twinkle = 0.66 + 0.34 * math.sin(self.t * (0.9 + 2.8 * art_e) + i * 1.7)
+            a = (0.28 + 0.30 * size) * twinkle * (0.85 + 0.72 * art_e) * e
+            if art_e > 0.03:
+                sg = cairo.RadialGradient(sx, sy, 0.0, sx, sy, 5.0 + 5.0 * art_e * size)
+                sg.add_color_stop_rgba(
+                    0.0, voice[0] / 255, voice[1] / 255, voice[2] / 255,
+                    0.34 * art_e * e,
+                )
+                sg.add_color_stop_rgba(1.0, voice[0] / 255, voice[1] / 255, voice[2] / 255, 0.0)
+                cr.set_source(sg)
+                cr.arc(sx, sy, 5.0 + 5.0 * art_e * size, 0.0, 2.0 * math.pi)
+                cr.fill()
+            if size > 0.58:
+                rgba(cr, warm_star, min(1.0, a) * 0.85)
+                cr.set_line_width(0.75)
+                arm = (2.2 + 2.2 * size) * (1.0 + 0.55 * art_e)
+                cr.move_to(sx - arm, sy); cr.line_to(sx + arm, sy)
+                cr.move_to(sx, sy - arm); cr.line_to(sx, sy + arm)
+                cr.stroke()
+            rgba(cr, warm_star, min(1.0, a))
+            cr.arc(sx, sy, 0.55 + 0.85 * size, 0.0, 2.0 * math.pi)
+            cr.fill()
+
+        # ---- Horizon light behind the ridges ----------------------------- #
+        hg = cairo.LinearGradient(0.0, y + h * 0.42, 0.0, y + h)
+        hg.add_color_stop_rgba(0.0, voice[0] / 255, voice[1] / 255, voice[2] / 255, 0.0)
+        hg.add_color_stop_rgba(
+            0.45, voice[0] / 255, voice[1] / 255, voice[2] / 255,
+            (0.10 + 0.40 * art_e) * e,
+        )
+        hg.add_color_stop_rgba(
+            0.80, mix(voice, gold, 0.35)[0] / 255, mix(voice, gold, 0.35)[1] / 255,
+            mix(voice, gold, 0.35)[2] / 255, (0.08 + 0.32 * art_e) * e,
+        )
+        hg.add_color_stop_rgba(1.0, accent[0] / 255, accent[1] / 255, accent[2] / 255, 0.0)
+        cr.set_source(hg)
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+
+        # ---- Sunset contour-wave ridges ---------------------------------- #
+        t = self.ridge_phase
+        amp_mul = 1.0 + 1.35 * art_e
+        line_mul = 1.0 + 1.15 * art_e
+
+        def liven(c):
+            return mix(c, (255, 250, 240), 0.11 * art_e)
+
+        line_warm = mix(mix(gold, (255, 250, 235), 0.25), voice, 0.45 * art_e)
+        line_cool = mix(mix(cyan_hi, (255, 255, 255), 0.22), voice, 0.45 * art_e)
+        far_top = liven(mix(cyan_hi, ink, 0.50))
+        far_bot = liven(mix(ink, cyan_hi, 0.16))
+        mid_top = liven(mix(accent, gold, 0.26))
+        mid_bot = liven(mix(ink, accent, 0.28))
+        magenta_top = liven(mix(magenta, accent, 0.34))
+        magenta_bot = liven(mix(ink, magenta, 0.20))
+        teal_top = liven(mix(cyan, magenta, 0.12))
+        teal_bot = liven(mix(ink, cyan, 0.18))
+
+        self._paint_ridge(
+            cr, x, y, w, h, 0.600, 5.0 * amp_mul, 0.92, 0.5, t * 0.20,
+            far_top, far_bot, min(1.0, 0.46 + 0.12 * art_e) * e, 0.90 * e,
+            line_color=line_cool, line_alpha=min(0.95, 0.32 * line_mul) * e,
+        )
+        self._paint_ridge(
+            cr, x, y, w, h, 0.675, 7.0 * amp_mul, 0.76, 1.8, t * 0.26,
+            mid_top, mid_bot, min(1.0, 0.58 + 0.12 * art_e) * e, 0.94 * e,
+            line_color=line_warm, line_alpha=min(0.95, 0.52 * line_mul) * e,
+            echoes=((3.2, 0.38, 0.85), (6.6, 0.16, 0.75)),
+        )
+        self._paint_ridge(
+            cr, x, y, w, h, 0.765, 6.4 * amp_mul, 1.04, 3.0, t * 0.22,
+            magenta_top, magenta_bot, min(1.0, 0.54 + 0.10 * art_e) * e, 0.95 * e,
+            line_color=mix(line_warm, voice, 0.25), line_alpha=min(0.95, 0.34 * line_mul) * e,
+            echoes=((3.0, 0.35, 0.8),),
+        )
+        self._paint_ridge(
+            cr, x, y, w, h, 0.855, 5.0 * amp_mul, 0.90, 4.5, t * 0.29,
+            teal_top, teal_bot, min(1.0, 0.68 + 0.08 * art_e) * e, 0.98 * e,
+            line_color=line_cool, line_alpha=min(0.95, 0.28 * line_mul) * e,
+            echoes=((2.8, 0.25, 0.75),),
+        )
+        self._paint_ridge(
+            cr, x, y, w, h, 0.950, 3.6 * (1.0 + 0.75 * art_e), 1.24, 5.7, t * 0.32,
+            mix(ink, (0, 0, 0), 0.10), mix(ink, (0, 0, 0), 0.35), 0.98 * e, 0.99 * e,
+            line_color=line_warm, line_alpha=min(0.95, 0.22 * line_mul) * e,
+        )
+
+        # ---- Ink wash behind the transcript so text stays crisp ---------- #
+        reserve = max(82.0, self.card_h * 0.50)
+        clear_a = max(0.30, min(0.86, (w - reserve - 20.0) / w))
+        clear_b = min(0.97, clear_a + 0.10)
+        scrim = cairo.LinearGradient(x, 0.0, x + w, 0.0)
+        scrim.add_color_stop_rgba(0.0, ink[0] / 255, ink[1] / 255, ink[2] / 255, 0.50 * e)
+        scrim.add_color_stop_rgba(0.05, ink[0] / 255, ink[1] / 255, ink[2] / 255, 0.56 * e)
+        scrim.add_color_stop_rgba(clear_a, ink[0] / 255, ink[1] / 255, ink[2] / 255, 0.48 * e)
+        scrim.add_color_stop_rgba(clear_b, ink[0] / 255, ink[1] / 255, ink[2] / 255, 0.02 * e)
+        scrim.add_color_stop_rgba(1.0, ink[0] / 255, ink[1] / 255, ink[2] / 255, 0.0)
+        cr.set_source(scrim)
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+
+        # Print grain over everything.
+        cr.save()
+        cr.set_source(self.grain)
+        cr.paint_with_alpha(min(1.0, 0.92 * e))
+        cr.restore()
+
         cr.restore()
 
     def paint_rim(self, cr, geom, a1, a2, energy):
         x, y, w, h, rad = geom[:5]
+        e = smoothstep(0.0, 1.0, self.expand)
         pal = self.palette
-        fg = pal["fg"]
-        # Soft outer accent halo.
-        for spread, alpha in ((3.0, 0.035), (7.0, 0.014)):
-            rounded_rect(
-                cr, x - spread / 2.0, y - spread / 2.0, w + spread, h + spread, rad + spread / 2.0
-            )
-            rgba(cr, a1, alpha * (0.7 + 0.6 * energy))
-            cr.set_line_width(spread)
-            cr.stroke()
-        rim = cairo.LinearGradient(x, y, x + w, y + h)
-        rim.add_color_stop_rgba(0.0, a1[0] / 255, a1[1] / 255, a1[2] / 255, 0.42)
-        rim.add_color_stop_rgba(0.5, fg[0] / 255, fg[1] / 255, fg[2] / 255, 0.20 if pal["is_light"] else 0.10)
-        rim.add_color_stop_rgba(1.0, a2[0] / 255, a2[1] / 255, a2[2] / 255, 0.34)
+        hover = self.orb_hover
+        accent = pal["accent"]
+        gold = pal["yellow"]
+
+        # Crisp print edge: a warm rim fading into the accent at bottom-right.
+        rim = cairo.LinearGradient(x, y, x + w * 0.88, y + h)
+        rim.add_color_stop_rgba(
+            0.0, 1.0, 240 / 255.0, 222 / 255.0,
+            lerp(0.20 + 0.10 * hover, 0.62 + 0.10 * hover, e),
+        )
+        rim.add_color_stop_rgba(0.26, 1.0, 0.93, 0.86, lerp(0.10, 0.22, e))
+        rim.add_color_stop_rgba(0.58, 1.0, 0.92, 0.85, 0.075)
+        rim.add_color_stop_rgba(0.82, gold[0] / 255, gold[1] / 255, gold[2] / 255, lerp(0.05, 0.28, e))
+        rim.add_color_stop_rgba(
+            1.0, accent[0] / 255, accent[1] / 255, accent[2] / 255,
+            lerp(0.06, 0.48 + 0.14 * hover, e),
+        )
         rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, max(1.0, rad - 0.5))
         cr.set_source(rim)
         cr.set_line_width(1.2)
         cr.stroke()
 
-    def paint_orb(self, cr, cx, cy, base, energy, out_energy, mic_energy):
-        """Minimal outlined circle with a small state icon (never a solid orb).
+        # Fine inner print-frame hairline once open.
+        if e > 0.03:
+            inset = 4.5
+            frame = cairo.LinearGradient(x, y, x + w, y + h)
+            frame.add_color_stop_rgba(0.0, 1.0, 0.91, 0.80, 0.24 * e)
+            frame.add_color_stop_rgba(0.45, 1.0, 0.90, 0.80, 0.06 * e)
+            frame.add_color_stop_rgba(1.0, accent[0] / 255, accent[1] / 255, accent[2] / 255, 0.16 * e)
+            rounded_rect(
+                cr, x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset,
+                max(1.0, rad - inset),
+            )
+            cr.set_source(frame)
+            cr.set_line_width(0.8)
+            cr.stroke()
 
-        Voice is shown with a simple equalizer only: teal while you talk,
-        rose while Gemini talks. Everything else is a quiet line icon.
-        """
+    def paint_voice_pill(self, cr, cx, cy, w, h, e, base, energy, out_energy, mic_energy):
+        """Softly squared black voice pill with a dot-matrix waveform."""
+        rad = self.collapsed_radius
+        bg_alpha = smoothstep(0.02, 0.38, e)
+        hover = self.orb_hover
+
+        # Black capsule body appears under the waveform as the card opens;
+        # when collapsed the outer surface is already this black pill.
+        if bg_alpha > 0.001:
+            # soft contact shadow under the voice pill
+            rgba(cr, (0, 0, 0), 0.42 * bg_alpha)
+            rounded_rect(
+                cr, cx - w / 2.0 + 1.0, cy - h / 2.0 + 2.2,
+                w - 2.0, h, rad
+            )
+            cr.fill()
+
+            body = cairo.LinearGradient(0, cy - h / 2.0, 0, cy + h / 2.0)
+            body.add_color_stop_rgba(0.0, 0.092 + 0.02 * hover, 0.092 + 0.02 * hover, 0.104 + 0.02 * hover, 0.98 * bg_alpha)
+            body.add_color_stop_rgba(0.55, 0.040, 0.040, 0.048, 0.98 * bg_alpha)
+            body.add_color_stop_rgba(1.0, 0.024, 0.024, 0.028, 0.98 * bg_alpha)
+            rounded_rect(cr, cx - w / 2.0, cy - h / 2.0, w, h, rad)
+            cr.set_source(body)
+            cr.fill()
+
+            cr.save()
+            rounded_rect(cr, cx - w / 2.0, cy - h / 2.0, w, h, rad)
+            cr.clip()
+            sheen = cairo.LinearGradient(0, cy - h / 2.0, 0, cy + h * 0.12)
+            sheen.add_color_stop_rgba(0.0, 1, 1, 1, (0.11 + 0.04 * hover) * bg_alpha)
+            sheen.add_color_stop_rgba(1.0, 1, 1, 1, 0.0)
+            cr.set_source(sheen)
+            cr.rectangle(cx - w / 2.0, cy - h / 2.0, w, h * 0.62)
+            cr.fill()
+            # inner hairline
+            rounded_rect(
+                cr, cx - w / 2.0 + 1.8, cy - h / 2.0 + 1.8,
+                w - 3.6, h - 3.6, max(1.0, rad - 1.8)
+            )
+            cr.set_source_rgba(1, 1, 1, 0.055 * bg_alpha)
+            cr.set_line_width(0.8)
+            cr.stroke()
+            cr.restore()
+
+            rim = cairo.LinearGradient(0, cy - h / 2.0, 0, cy + h / 2.0)
+            rim.add_color_stop_rgba(0.0, 1, 1, 1, (0.24 + 0.12 * hover) * bg_alpha)
+            rim.add_color_stop_rgba(0.45, 1, 1, 1, 0.075 * bg_alpha)
+            rim.add_color_stop_rgba(1.0, 1, 1, 1, 0.055 * bg_alpha)
+            rounded_rect(
+                cr, cx - w / 2.0 + 0.5, cy - h / 2.0 + 0.5,
+                w - 1.0, h - 1.0, max(1.0, rad - 0.5)
+            )
+            cr.set_source(rim)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+            # thin highlight along the top lip
+            cr.save()
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_line_width(1.0)
+            lip_y = cy - h / 2.0 + 1.1
+            lip_l = cx - w / 2.0 + rad + 2.0
+            lip_r = cx + w / 2.0 - rad - 2.0
+            lip = cairo.LinearGradient(lip_l, 0.0, lip_r, 0.0)
+            lip.add_color_stop_rgba(0.0, 1, 1, 1, 0.44 * bg_alpha)
+            lip.add_color_stop_rgba(0.55, 1, 1, 1, 0.13 * bg_alpha)
+            lip.add_color_stop_rgba(1.0, 1, 1, 1, 0.0)
+            cr.set_source(lip)
+            cr.move_to(lip_l, lip_y)
+            cr.line_to(lip_r, lip_y)
+            cr.stroke()
+            cr.restore()
+
+        cr.save()
+        rounded_rect(cr, cx - w / 2.0, cy - h / 2.0, w, h, rad)
+        cr.clip()
+        self._draw_dot_grid(
+            cr, cx, cy, w, h, 19, 9, 6.5, 2.8, 0.82,
+            1.0, base, out_energy, mic_energy,
+        )
+        cr.restore()
+
+    def _draw_dot_grid(
+        self, cr, cx, cy, w, h, cols, rows, inset_x, inset_y, dot_r,
+        layer_alpha, base, out_e, mic_e,
+    ):
         kind = self.state_kind
-        pal = self.palette
-        hover = 1.0 + 0.04 * self.orb_hover
-        r = self.orb_r * hover
+        tint = mix((244, 243, 238), base, 0.15)
+        grid_w = w - 2.0 * inset_x
+        grid_h = h - 2.0 * inset_y
+        step_x = grid_w / (cols - 1.0)
+        step_y = grid_h / (rows - 1.0)
+        x0 = cx - grid_w / 2.0
+        y0 = cy - grid_h / 2.0
 
-        # Barely-there tinted disc so the ring reads as glass, not a solid ball.
-        rgba(cr, base, 0.055 + 0.035 * energy)
-        cr.arc(cx, cy, r, 0, 2 * math.pi)
-        cr.fill()
-        rgba(cr, mix(base, pal["fg_primary"], 0.10), 0.88)
-        cr.set_line_width(1.6)
-        cr.arc(cx, cy, r, 0, 2 * math.pi)
-        cr.stroke()
-
-        icon = mix(base, (0, 0, 0) if pal["is_light"] else (255, 255, 255), 0.10 if pal["is_light"] else 0.22)
-
-        if kind in ("hearing", "speaking"):
-            # Equalizer bars — the only moving element, and only for voice.
-            level = mic_energy if kind == "hearing" else out_energy
-            phase = self.bar_phase if kind == "hearing" else self.wave_phase
-            bars = 5
-            spacing = r * 0.285
-            total = spacing * (bars - 1)
-            cr.save()
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.set_line_width(2.2)
-            rgba(cr, icon, 0.94)
-            for i in range(bars):
-                bx = cx - total / 2.0 + i * spacing
-                w1 = 0.5 + 0.5 * math.sin(phase * 0.95 + i * 1.22)
-                w2 = 0.5 + 0.5 * math.sin(phase * 0.52 + i * 0.83 + 0.8)
-                amp = max(0.16, w1 * 0.55 + w2 * 0.45)
-                reach = (r - 7.0) * 0.78 * (0.35 + 0.65 * level)
-                half = min(1.5 + amp * (0.9 + reach), r - 6.2)
-                cr.move_to(bx, cy - half)
-                cr.line_to(bx, cy + half)
-                cr.stroke()
-            cr.restore()
-        elif kind == "listening":
-            # Quiet outline microphone.
-            cr.save()
-            cr.set_line_width(1.7)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            rgba(cr, icon, 0.90)
-            rounded_rect(cr, cx - 2.8, cy - 8.2, 5.6, 10.2, 2.8)
-            cr.stroke()
-            cr.arc(cx, cy - 1.7, 6.3, 0.16 * math.pi, 0.84 * math.pi)
-            cr.stroke()
-            cr.move_to(cx, cy + 4.6)
-            cr.line_to(cx, cy + 8.0)
-            cr.stroke()
-            cr.move_to(cx - 3.4, cy + 8.0)
-            cr.line_to(cx + 3.4, cy + 8.0)
-            cr.stroke()
-            cr.restore()
-        elif kind == "paused":
-            bw, bh, gap = max(2.5, r * 0.16), r * 0.50, max(1.9, r * 0.13)
-            rgba(cr, icon, 0.90)
-            rounded_rect(cr, cx - gap - bw, cy - bh, bw, bh * 2.0, 1.0)
-            cr.fill()
-            rounded_rect(cr, cx + gap, cy - bh, bw, bh * 2.0, 1.0)
-            cr.fill()
-        elif kind == "ended":
-            cr.arc(cx, cy, max(2.0, r * 0.13), 0, 2 * math.pi)
-            rgba(cr, icon, 0.75)
-            cr.fill()
+        voice_kind = kind in ("listening", "hearing", "speaking")
+        if kind == "hearing":
+            level = min(1.0, max(0.10, mic_e * 1.12))
+        elif kind == "speaking":
+            level = min(1.0, max(0.10, out_e * 1.12))
         else:
-            # Working / thinking / connecting: three quiet sequential dots.
-            phase = self.work_phase * (1.45 if kind == "working" else 0.95)
-            spacing = r * 0.32
-            base_alpha = 0.32 if kind == "working" else 0.26
-            for i in range(3):
-                dx = cx + (i - 1) * spacing
-                pulse = 0.5 + 0.5 * math.sin(phase - i * 0.95)
-                rgba(cr, icon, base_alpha + 0.58 * pulse)
-                cr.arc(dx, cy, max(1.45, r * 0.085), 0, 2 * math.pi)
+            level = 0.0
+
+        phase = self.dot_phase
+        work = self.work_phase * (1.05 if kind == "working" else 0.75)
+        center_row = (rows - 1) / 2.0
+        center_col = (cols - 1) / 2.0
+
+        # Soft ambient glow behind the waveform.
+        if voice_kind and layer_alpha > 0.01:
+            cr.save()
+            cr.translate(cx, cy)
+            cr.scale(w * 0.46, max(4.5, h * 0.42))
+            glow = cairo.RadialGradient(0, 0, 0, 0, 0, 1.0)
+            if kind == "listening":
+                ga = 0.035 * layer_alpha
+            else:
+                ga = (0.055 + 0.065 * level) * layer_alpha
+            glow.add_color_stop_rgba(0.0, tint[0] / 255, tint[1] / 255, tint[2] / 255, ga)
+            glow.add_color_stop_rgba(1.0, tint[0] / 255, tint[1] / 255, tint[2] / 255, 0.0)
+            cr.set_source(glow)
+            cr.arc(0, 0, 1.0, 0, 2 * math.pi)
+            cr.fill()
+            cr.restore()
+
+        amps = [0.0] * cols
+        if voice_kind:
+            for ci in range(cols):
+                c = (ci / (cols - 1.0)) * 2.0 - 1.0
+                if kind == "listening":
+                    # Calm, slow ripple; ignores low-level mic noise entirely.
+                    env = 0.5 + 0.5 * math.sin(
+                        phase * 0.55 + ci * 0.31
+                        + 0.6 * math.sin(phase * 0.33 + ci * 0.11)
+                    )
+                else:
+                    s1 = 0.5 + 0.5 * math.sin(
+                        phase * 0.95 + ci * 0.46
+                        + 0.75 * math.sin(phase * 0.42 + ci * 0.17)
+                    )
+                    s2 = 0.5 + 0.5 * math.sin(phase * 0.58 - ci * 0.23 + 1.3)
+                    env = (0.62 * s1 + 0.38 * s2) ** 2.0
+                env *= 0.72 + 0.28 * (1.0 - abs(c) ** 1.7)
+                amps[ci] = env
+
+        for ri in range(rows):
+            dy = ri - center_row
+            for ci in range(cols):
+                x = x0 + ci * step_x
+                y = y0 + ri * step_y
+                active = 0.0
+                if voice_kind:
+                    env = amps[ci]
+                    if kind == "listening":
+                        sigma = 0.45 + 0.35 * env
+                        peak = 0.09 + 0.26 * env
+                        active = peak * math.exp(-(dy * dy) / (2.0 * sigma * sigma))
+                    else:
+                        lvl = max(0.0, min(1.0, level))
+                        sigma = (
+                            0.52
+                            + (0.95 + 0.95 * lvl) * (0.20 + 0.80 * env)
+                            * (0.42 + 0.58 * lvl)
+                            + 0.27 * lvl
+                        )
+                        peak = 0.22 + 0.84 * (0.25 + 0.75 * env) * (0.40 + 0.60 * lvl)
+                        active = peak * math.exp(-(dy * dy) / (2.0 * sigma * sigma))
+                        active *= 0.90 + 0.10 * math.sin(phase * 1.4 + ci * 0.70)
+                    active = max(0.0, min(0.95, active))
+                elif kind in ("working", "connecting"):
+                    # Three quiet sequential dots along the center row.
+                    if abs(dy) < 0.01:
+                        for k, off in enumerate((-2, 0, 2)):
+                            if ci == int(round(center_col)) + off:
+                                pulse = 0.5 + 0.5 * math.sin(work - k * 1.15)
+                                active = 0.10 + 0.62 * (pulse ** 2)
+
+                a = min(1.0, (0.048 + active * 0.92) * layer_alpha)
+                if a <= 0.006:
+                    continue
+                if active > 0.06:
+                    rgba(cr, tint, min(0.5, active * 0.28) * layer_alpha)
+                    cr.arc(x, y, dot_r * 2.15, 0, 2 * math.pi)
+                    cr.fill()
+                    rgba(cr, mix(tint, (255, 255, 255), 0.32), a)
+                else:
+                    rgba(cr, (235, 235, 235), a)
+                cr.arc(x, y, dot_r, 0, 2 * math.pi)
                 cr.fill()
 
-    def status_label(self):
-        kind = self.state_kind
-        if self.paused or self.state == "paused" or kind == "paused":
-            return "PAUSED"
-        if self.state == "ended" or kind == "ended":
-            return "ENDED"
-        if self.state == "connecting":
-            return "CONNECTING"
-        if self.state == "working":
-            label = TOOL_STATUS.get(
-                self.tool,
-                self.tool.replace("_", " ").upper()[:14] if self.tool else "WORKING",
+        if kind == "paused":
+            bar_w = max(1.7, dot_r * 1.9)
+            bar_h = h * 0.34
+            gap = bar_w * 1.15
+            rgba(cr, (238, 238, 238), 0.82 * layer_alpha)
+            rounded_rect(
+                cr, cx - gap / 2.0 - bar_w, cy - bar_h / 2.0,
+                bar_w, bar_h, bar_w / 2.0
             )
-            return label or "WORKING"
-        if kind == "speaking":
-            return "SPEAKING"
-        if kind == "hearing":
-            return "HEARING YOU"
-        if kind == "working":
-            return "THINKING"
-        return "LISTENING"
+            cr.fill()
+            rounded_rect(
+                cr, cx + gap / 2.0, cy - bar_h / 2.0,
+                bar_w, bar_h, bar_w / 2.0
+            )
+            cr.fill()
 
     def paint_text(self, cr, a1, a2, energy, geom):
         pal = self.palette
-        fg = pal["fg_primary"]
+        accent = pal["accent"]
+        gold = pal["yellow"]
+        # Warm gallery-white inks work over the poster art.
+        fg = (255, 247, 236)
+        fg_soft = (243, 232, 221)
+        fg_muted = (218, 207, 203)
+        paper_ink = mix(pal["bg_deep"], (6, 7, 15), 0.45)
         kind = self.state_kind
         text_x = self.text_left
         right = self.text_right
         text_w = right - text_x
         card_x, card_y, card_w, card_h = self.card
 
-        # Compact status label lives under the orb in the left rail, so the
-        # text column gets the full height of the card (no header row).
-        status = self.status_label()
-        l_layout = make_layout(cr, status, MONO_FONT, 9.0, Pango.Weight.BOLD)
-        l_attrs = Pango.AttrList()
-        l_attrs.insert(Pango.attr_letter_spacing_new(int(0.8 * Pango.SCALE)))
-        l_layout.set_attributes(l_attrs)
-        lw, lh = l_layout.get_pixel_size()
-        label_x = self.orb_expanded[0] - lw / 2.0
-        label_y = self.orb_expanded[1] + self.orb_visual_r + 9.0
-        if kind in ("paused", "ended"):
-            label_color = pal["fg_muted"]
-            label_alpha = 0.92
-        else:
-            label_color = mix(self.cur_color, fg, 0.24)
-            label_alpha = 0.95
-        self.draw_text(cr, l_layout, label_x, label_y, label_color, label_alpha)
-
-        # On-screen controls: pause/play and stop (the rest stays click-through).
+        # Small squared ink stamps for pause/play and stop.
         def draw_control_button(center, hovered):
             cx, cy = center
-            bone = pal["accent"] if hovered else fg
-            rgba(cr, bone, 0.20 if hovered else 0.06)
-            cr.arc(cx, cy, CONTROL_RADIUS, 0, 2 * math.pi)
-            cr.fill()
+            size = CONTROL_RADIUS * 2.0
+            cr.save()
+            cr.translate(cx - CONTROL_RADIUS, cy - CONTROL_RADIUS)
             if hovered:
-                rgba(cr, pal["accent"], 0.55)
-                cr.set_line_width(1.1)
-                cr.arc(cx, cy, CONTROL_RADIUS, 0, 2 * math.pi)
-                cr.stroke()
-            return pal["accent"] if hovered else pal["fg_soft"]
+                glow = cairo.RadialGradient(CONTROL_RADIUS, CONTROL_RADIUS, 4.0, CONTROL_RADIUS, CONTROL_RADIUS, CONTROL_RADIUS * 2.2)
+                glow.add_color_stop_rgba(0.0, gold[0] / 255, gold[1] / 255, gold[2] / 255, 0.26)
+                glow.add_color_stop_rgba(1.0, gold[0] / 255, gold[1] / 255, gold[2] / 255, 0.0)
+                cr.set_source(glow)
+                cr.arc(CONTROL_RADIUS, CONTROL_RADIUS, CONTROL_RADIUS * 2.2, 0.0, 2.0 * math.pi)
+                cr.fill()
+            rounded_rect(cr, 0.0, 0.0, size, size, 7.0)
+            if hovered:
+                fill = cairo.LinearGradient(0.0, 0.0, 0.0, size)
+                fill.add_color_stop_rgba(0.0, gold[0] / 255, gold[1] / 255, gold[2] / 255, 0.98)
+                fill.add_color_stop_rgba(1.0, accent[0] / 255, accent[1] / 255, accent[2] / 255, 0.96)
+            else:
+                fill = cairo.LinearGradient(0.0, 0.0, 0.0, size)
+                fill.add_color_stop_rgba(0.0, paper_ink[0] / 255, paper_ink[1] / 255, paper_ink[2] / 255, 0.80)
+                fill.add_color_stop_rgba(1.0, 4 / 255.0, 4 / 255.0, 9 / 255.0, 0.88)
+            cr.set_source(fill)
+            cr.fill()
+            rounded_rect(cr, 0.5, 0.5, size - 1.0, size - 1.0, 6.5)
+            if hovered:
+                rgba(cr, (255, 250, 240), 0.85)
+            else:
+                rim_g = cairo.LinearGradient(0.0, 0.0, size, size)
+                rim_g.add_color_stop_rgba(0.0, 1.0, 0.93, 0.85, 0.68)
+                rim_g.add_color_stop_rgba(0.55, 1.0, 0.90, 0.82, 0.18)
+                rim_g.add_color_stop_rgba(1.0, accent[0] / 255, accent[1] / 255, accent[2] / 255, 0.58)
+                cr.set_source(rim_g)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            # tiny top highlight
+            lip = cairo.LinearGradient(7.0, 0.0, size - 7.0, 0.0)
+            lip.add_color_stop_rgba(0.0, 1, 1, 1, 0.0)
+            lip.add_color_stop_rgba(0.35, 1, 1, 1, 0.38 if not hovered else 0.75)
+            lip.add_color_stop_rgba(1.0, 1, 1, 1, 0.0)
+            cr.set_source(lip)
+            cr.set_line_width(0.9)
+            cr.move_to(7.0, 1.25)
+            cr.line_to(size - 7.0, 1.25)
+            cr.stroke()
+            cr.restore()
+            if hovered:
+                return paper_ink
+            return fg_soft
 
         pause_color = draw_control_button(self.pause_center, self.hover_pause)
         px, py = self.pause_center
-        rgba(cr, pause_color, 0.95)
+        rgba(cr, pause_color, 0.97)
         if self.paused:
             cr.move_to(px - 2.2, py - 4.2)
             cr.line_to(px + 4.0, py)
@@ -1388,7 +1887,7 @@ class VoiceOverlay:
         stop_color = draw_control_button(self.stop_center, self.hover_stop)
         sx, sy = self.stop_center
         rounded_rect(cr, sx - 3.4, sy - 3.4, 6.8, 6.8, 1.7)
-        rgba(cr, stop_color, 0.95)
+        rgba(cr, stop_color, 0.97)
         cr.fill()
 
         # User line: compact, single-line, on the same row as the controls.
@@ -1398,14 +1897,18 @@ class VoiceOverlay:
         user_w = max(60.0, user_right - user_x)
         if self.user_text:
             prefix = make_layout(cr, "You", UI_FONT, 12.0, Pango.Weight.SEMIBOLD)
-            self.draw_text(cr, prefix, text_x, uy + 0.5, pal["fg_faint"], 0.95)
+            self.draw_text(cr, prefix, text_x, uy + 0.5, mix(gold, (255, 246, 235), 0.35), 0.96)
             u_text = self.user_text[: int(self.user_anim)]
             if u_text:
                 u_layout = make_layout(
                     cr, u_text, UI_FONT, 12.0, Pango.Weight.NORMAL, width=user_w, wrap=False
                 )
-                self.draw_text(cr, u_layout, user_x, uy + 0.5, pal["fg_soft"], 0.95)
-            rgba(cr, fg, 0.07)
+                self.draw_text(cr, u_layout, user_x, uy + 0.5, fg_soft, 0.95)
+            divider = cairo.LinearGradient(text_x, 0.0, text_x + user_w + 30.0, 0.0)
+            divider.add_color_stop_rgba(0.0, gold[0] / 255, gold[1] / 255, gold[2] / 255, 0.34)
+            divider.add_color_stop_rgba(0.45, accent[0] / 255, accent[1] / 255, accent[2] / 255, 0.20)
+            divider.add_color_stop_rgba(1.0, accent[0] / 255, accent[1] / 255, accent[2] / 255, 0.0)
+            cr.set_source(divider)
             cr.rectangle(text_x, card_y + 35.5, user_w + 30.0, 1.0)
             cr.fill()
 
@@ -1458,10 +1961,12 @@ class VoiceOverlay:
                     if caret_x > 0.2:
                         cr.rectangle(text_x, top_y + caret_y, caret_x + 0.8, caret_h + 1.5)
                     cr.clip()
-                    self.draw_text(cr, g_layout, text_x, top_y, fg, 0.98)
+                    self.draw_text(cr, g_layout, text_x + 0.7, top_y + 1.1, (4, 5, 11), 0.46)
+                    self.draw_text(cr, g_layout, text_x, top_y, fg, 0.99)
                     cr.restore()
                 else:
-                    self.draw_text(cr, g_layout, text_x, top_y, fg, 0.98)
+                    self.draw_text(cr, g_layout, text_x + 0.7, top_y + 1.1, (4, 5, 11), 0.46)
+                    self.draw_text(cr, g_layout, text_x, top_y, fg, 0.99)
                 cr.restore()
         elif kind != "ended":
             if kind == "paused":
@@ -1477,7 +1982,8 @@ class VoiceOverlay:
             else:
                 placeholder = "Listening…"
             p_layout = make_layout(cr, placeholder, UI_FONT, 14.5, Pango.Weight.NORMAL)
-            self.draw_text(cr, p_layout, text_x, gy + 1.0, pal["fg_muted"], 0.86)
+            self.draw_text(cr, p_layout, text_x + 0.6, gy + 1.6, (4, 5, 11), 0.40)
+            self.draw_text(cr, p_layout, text_x, gy + 1.0, fg_muted, 0.90)
 
     # ------------------------------------------------------------------ #
     # Standalone demo (used for visual testing and screenshots)

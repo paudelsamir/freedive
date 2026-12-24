@@ -99,6 +99,16 @@ def log(message: str) -> None:
         print(f"[{stamp}] {message}", file=sys.stderr, flush=True)
 
 
+def _ui_sound(kind: str) -> None:
+    """Soft synthesized chime for start/stop/pause. Never blocks a session."""
+    try:
+        import chimes
+
+        chimes.play(kind, enabled=chimes.sound_enabled())
+    except Exception:
+        pass
+
+
 def osd(message: str, icon: str = "microphone", duration_ms: int = 2200) -> None:
     """Show a short Omarchy on-screen display (best effort)."""
     if not shutil.which("omarchy"):
@@ -399,6 +409,9 @@ def cmd_start(wait: float = 8.0) -> int:
             close_fds=True,
             cwd=str(APP_DIR),
         )
+    # Sound the toggle right away: loading the voice stack can take a moment,
+    # and waiting for the session pid made the first open feel silent.
+    _ui_sound("open")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         if session_pid():
@@ -417,6 +430,7 @@ def cmd_stop(wait: float = 4.0) -> int:
         with contextlib.suppress(OSError):
             PID_FILE.unlink()
         return 0
+    _ui_sound("close")
     with contextlib.suppress(ProcessLookupError):
         os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + wait
@@ -476,6 +490,10 @@ class LiveConversation:
         self.speaking = False
         self._play_started = 0.0
         self._play_bytes = 0
+        self._player_target = ""
+        self._last_target_check = 0.0
+        self._output_logged = None
+        self._output_error_at = 0.0
         # Gemini audio is queued so pausing freezes playback and resuming
         # continues from (almost) the same spot instead of skipping ahead.
         self.audio_queue: deque[bytes] = deque()
@@ -523,14 +541,44 @@ class LiveConversation:
         self.speaking = False
 
     # -- audio out -------------------------------------------------------- #
+    def _pinned_output(self) -> str:
+        return str(self.cfg.get("OUTPUT_DEVICE", "") or "").strip()
+
+    async def _default_sink(self) -> str:
+        """Ask PipeWire/Pulse for the current default sink (empty if unknown)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pactl", "get-default-sink",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), 0.6)
+        except Exception:
+            return ""
+        if proc.returncode != 0:
+            return ""
+        lines = out.decode("utf-8", "ignore").splitlines()
+        return lines[0].strip() if lines else ""
+
+    async def _output_target(self) -> str:
+        """Pinned OUTPUT_DEVICE, otherwise whichever output is default now."""
+        pinned = self._pinned_output()
+        return pinned if pinned else await self._default_sink()
+
+    def _log_output_error(self, message: str) -> None:
+        now = time.monotonic()
+        if now - self._output_error_at >= 3.0:
+            log(f"Audio output problem: {message}")
+            self._output_error_at = now
+
     async def _spawn_player(self) -> asyncio.subprocess.Process | None:
+        target = await self._output_target()
         cmd = [
             "paplay", "--raw", "--format=s16le", f"--rate={OUTPUT_RATE}",
             "--channels=1", "--latency-msec=30", "--client-name=freedive",
         ]
-        device = self.cfg.get("OUTPUT_DEVICE", "").strip()
-        if device:
-            cmd += ["--device", device]
+        if target:
+            cmd += ["--device", target]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
@@ -544,7 +592,12 @@ class LiveConversation:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), 1)
             return None
+        if target != self._output_logged:
+            log(f"Audio output: {target or 'system default'}")
+            self._output_logged = target
         self.player = proc
+        self._player_target = target
+        self._last_target_check = time.monotonic()
         self._play_started = time.monotonic()
         self._play_bytes = 0
         return proc
@@ -572,16 +625,6 @@ class LiveConversation:
         if self.paused:
             self._requeue_front(pcm)
             return False
-        player = self.player
-        if player is None or player.returncode is not None:
-            player = await self._spawn_player()
-            if player is None:
-                self._requeue_front(pcm)
-                return False
-        if self.paused or self.player is not player:
-            if self.paused:
-                self._requeue_front(pcm)
-            return False
         if self.overlay is not None:
             self.overlay.level(out=pcm_level(pcm))
         self.speaking = True
@@ -591,34 +634,84 @@ class LiveConversation:
         max_lead = int(bytes_per_sec * 0.25)
         slice_bytes = 1920  # 40ms of s16le mono at 24 kHz
         offset = 0
-        try:
-            assert player.stdin is not None
-            while offset < len(pcm):
-                if self.paused or self.player is not player:
+        retries = 0
+        while offset < len(pcm):
+            if self.paused:
+                self._requeue_front(pcm[offset:])
+                return False
+
+            player = self.player
+            if player is not None and player.returncode is not None:
+                self._log_output_error(f"paplay exited with code {player.returncode}")
+                self.player = None
+                player = None
+
+            # Follow live output switches (headphones <-> speakers). A long
+            # lived paplay stream can stay glued to a device that was removed
+            # or is no longer the default, so check and re-target it.
+            if (
+                player is not None
+                and not self._pinned_output()
+                and time.monotonic() - self._last_target_check >= 0.35
+            ):
+                self._last_target_check = time.monotonic()
+                target = await self._output_target()
+                if target and target != self._player_target:
+                    log(f"Audio output moved to {target}")
+                    await self.flush_player(clear_queue=False)
+                    self.speaking = True
+                    player = None
+
+            if player is None:
+                try:
+                    player = await self._spawn_player()
+                except OSError as exc:
+                    self._log_output_error(f"cannot start paplay: {exc}")
+                    return False
+                if player is None:
                     if self.paused:
                         self._requeue_front(pcm[offset:])
                     return False
-                lead = self._play_bytes - (time.monotonic() - self._play_started) * bytes_per_sec
-                if lead > max_lead:
-                    await asyncio.sleep(min(0.04, (lead - max_lead) / bytes_per_sec))
-                    continue
-                piece = pcm[offset : offset + slice_bytes]
+                self.speaking = True
+
+            if self.paused or self.player is not player:
+                if self.paused:
+                    self._requeue_front(pcm[offset:])
+                return False
+
+            lead = self._play_bytes - (time.monotonic() - self._play_started) * bytes_per_sec
+            if lead > max_lead:
+                await asyncio.sleep(min(0.04, (lead - max_lead) / bytes_per_sec))
+                continue
+
+            piece = pcm[offset : offset + slice_bytes]
+            try:
+                assert player.stdin is not None
                 player.stdin.write(piece)
                 await player.stdin.drain()
-                offset += len(piece)
-                self._play_bytes += len(piece)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            if self.player is player:
-                await self.flush_player(clear_queue=False)
-            if self.paused:
-                self._requeue_front(pcm[offset:])
-            return False
-        return not self.paused and self.player is player
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                self._log_output_error(str(exc) or type(exc).__name__)
+                if self.player is player:
+                    await self.flush_player(clear_queue=False)
+                if self.paused:
+                    self._requeue_front(pcm[offset:])
+                    return False
+                retries += 1
+                if retries <= 2:
+                    self.speaking = True
+                    continue
+                return False
+            offset += len(piece)
+            self._play_bytes += len(piece)
+            retries = 0
+        return not self.paused and self.player is not None and self.player.returncode is None
 
     async def flush_player(self, clear_queue: bool = True) -> None:
         """Drop buffered audio immediately (the user barged in or paused)."""
         proc, self.player = self.player, None
         self.speaking = False
+        self._player_target = ""
+        self._last_target_check = 0.0
         self._play_bytes = 0
         self._play_started = 0.0
         if clear_queue:
@@ -1536,6 +1629,7 @@ async def _set_paused(conv: LiveConversation, paused: bool) -> None:
     if conv.paused == paused:
         return
     conv.paused = paused
+    _ui_sound("pause" if paused else "resume")
     if paused:
         # Stop the sound now but keep queued chunks so resuming continues
         # from the same sentence, like a media pause.
