@@ -47,6 +47,24 @@ USER_HOME = Path.home()
 INPUT_RATE = 16000  # Gemini Live expects 16 kHz s16le mono in
 OUTPUT_RATE = 24000  # ...and answers with 24 kHz s16le mono
 CHUNK_BYTES = 1024  # 32 ms of mic audio per WebSocket frame
+# On speakers the mic hears Gemini's own voice, which makes the server think
+# the user interrupted and cut the answer off. While Gemini is speaking we
+# therefore withhold the mic for speakers, then wait this long after the last
+# audio sample before listening again so room echo has died down too.
+ECHO_TAIL_S = 0.65
+
+
+def _is_private_output(sink: str) -> bool:
+    """Whether an output is almost certainly headphones rather than speakers."""
+    name = (sink or "").strip().lower()
+    if not name:
+        return False
+    # Bluetooth headsets/earbuds (and Bluetooth outputs in general) are
+    # personal; analog/HDMI/USB sinks are conservatively treated as speakers.
+    return name.startswith("bluez_output.") or any(
+        word in name
+        for word in ("headphone", "headset", "earbud", "earphone", "airpod", "buds")
+    )
 
 DEFAULTS = {
     "GEMINI_API_KEY": "",
@@ -494,6 +512,8 @@ class LiveConversation:
         self._last_target_check = 0.0
         self._output_logged = None
         self._output_error_at = 0.0
+        self._output_private = False
+        self._last_audio_at = 0.0
         # Gemini audio is queued so pausing freezes playback and resuming
         # continues from (almost) the same spot instead of skipping ahead.
         self.audio_queue: deque[bytes] = deque()
@@ -597,6 +617,7 @@ class LiveConversation:
             self._output_logged = target
         self.player = proc
         self._player_target = target
+        self._output_private = _is_private_output(target)
         self._last_target_check = time.monotonic()
         self._play_started = time.monotonic()
         self._play_bytes = 0
@@ -605,6 +626,7 @@ class LiveConversation:
     def enqueue_audio(self, pcm: bytes) -> None:
         if not pcm:
             return
+        self._last_audio_at = time.monotonic()
         self.audio_queue.append(pcm)
         self.audio_queued_bytes += len(pcm)
         # Bound memory if a session is left paused for a very long time.
@@ -703,8 +725,18 @@ class LiveConversation:
                 return False
             offset += len(piece)
             self._play_bytes += len(piece)
+            self._last_audio_at = time.monotonic()
             retries = 0
         return not self.paused and self.player is not None and self.player.returncode is None
+
+    def echo_guard_active(self, now: float | None = None) -> bool:
+        """Whether mic uploads should be silenced to stop Gemini hearing itself."""
+        if self._output_private:
+            return False
+        if self.speaking or self.audio_queue or self.audio_queued_bytes > 0:
+            return True
+        now = time.monotonic() if now is None else now
+        return now - self._last_audio_at < ECHO_TAIL_S
 
     async def flush_player(self, clear_queue: bool = True) -> None:
         """Drop buffered audio immediately (the user barged in or paused)."""
@@ -1557,6 +1589,12 @@ async def _pump_mic(session, conv: LiveConversation, types) -> None:
                 continue
             if conv.overlay is not None:
                 conv.overlay.level(mic=pcm_level(chunk))
+            # On speakers, sending the live mic while Gemini talks feeds
+            # Gemini's own voice back to the server, which interrupts the
+            # answer over and over. Send silence during output plus a short
+            # tail instead; headphones keep full voice barge-in.
+            if conv.echo_guard_active():
+                chunk = bytes(len(chunk))
             await session.send_realtime_input(
                 audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={INPUT_RATE}")
             )
