@@ -3,11 +3,11 @@
 **A quiet, voice-first assistant for your Linux desktop.**  
 Tap a shortcut, talk naturally, and keep working. Freedive lives in a tiny glass orb at the bottom of the screen, opens into a streaming transcript when you need it, and gets out of the way when you click outside.
 
-![Freedive HUD over a minimal desktop](docs/media/overview-poster.png)
+![Freedive planning a Friday trip across the Weekender, Terminal and Browser windows](docs/media/overview-poster.png)
 
 ## Demo
 
-[Watch the full overview](docs/media/overview.mp4) (62s, full screen) — shows the full flow: listening, dictation, screen annotation, commands, clipboard, memory, pause/resume, collapse, and stop.
+[Watch the overview](docs/media/overview.mp4) (51s, full screen). A title card opens onto a live take on the new HUD: Freedive answers a question, types a packing list into the Weekender window, fills the weather card from a Terminal lookup, points at the Save trip button, and opens a site in the Browser. A matching card with the bat mark closes the film.
 
 https://github.com/user-attachments/assets/70096484-7ea4-482b-b446-12083c129b31
 
