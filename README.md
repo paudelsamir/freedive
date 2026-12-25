@@ -9,7 +9,7 @@ Tap a shortcut, talk naturally, and keep working. Freedive lives in a tiny glass
 
 [Watch the overview](docs/media/overview.mp4) (51s, full screen). A title card opens onto a live take on the new HUD: Freedive answers a question, types a packing list into the Weekender window, fills the weather card from a Terminal lookup, points at the Save trip button, and opens a site in the Browser. A matching card with the bat mark closes the film.
 
-https://github.com/user-attachments/assets/70096484-7ea4-482b-b446-12083c129b31
+https://github.com/user-attachments/assets/24ab1b87-6c37-4c30-9cfd-cc8680999c1a
 
 ## Why Freedive
 
