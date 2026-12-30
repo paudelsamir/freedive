@@ -26,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -268,6 +269,10 @@ class VoiceOverlay:
         self._out_t = 0.0
         self._last_write = 0.0
         self._warned = False
+        # Typed questions and history requests travel back from the HUD as
+        # JSON lines on its stdout.
+        self.events: asyncio.Queue[dict] | None = None
+        self._reader: threading.Thread | None = None
         if not _truthy(cfg.get("OVERLAY", "true"), True):
             return
         if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
@@ -279,16 +284,47 @@ class VoiceOverlay:
         if not os.path.exists(python):
             python = shutil.which("python3") or sys.executable
         try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        try:
             self.proc = subprocess.Popen(
                 [python, str(script)],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 cwd=str(APP_DIR),
             )
+            if loop is not None and self.proc.stdout is not None:
+                self.events = asyncio.Queue()
+                self._reader = threading.Thread(
+                    target=self._read_events,
+                    args=(self.proc.stdout, loop, self.events),
+                    daemon=True,
+                )
+                self._reader.start()
         except Exception as exc:  # noqa: BLE001 - voice must work without HUD
             log(f"Overlay unavailable: {exc}")
             self.proc = None
+
+    @staticmethod
+    def _read_events(stream, loop, queue) -> None:
+        """Forward overlay stdout JSON lines to the session event loop."""
+        try:
+            for raw in stream:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, event)
+        except Exception:
+            pass
 
     @property
     def active(self) -> bool:
@@ -311,14 +347,27 @@ class VoiceOverlay:
     def state(self, name: str, tool: str = "") -> None:
         self._write({"type": "state", "name": name, "tool": tool})
 
-    def transcript(self, user: str, gemini: str) -> None:
-        self._write({"type": "transcript", "user": user, "gemini": gemini})
+    def transcript(
+        self,
+        user: str,
+        gemini: str,
+        turns: list[list[str]] | None = None,
+    ) -> None:
+        payload: dict = {"type": "transcript", "user": user, "gemini": gemini}
+        if turns is not None:
+            payload["turns"] = [
+                [role, text] for role, text in turns if str(text).strip()
+            ]
+        self._write(payload)
 
     def annotation(self, x: float, y: float, label: str = "") -> None:
         if self.active:
             self._write(
                 {"type": "annotation", "x": round(float(x), 1), "y": round(float(y), 1), "label": label}
             )
+
+    def history(self, items: list[dict]) -> None:
+        self._write({"type": "history", "items": items})
 
     def level(self, *, mic: float | None = None, out: float | None = None) -> None:
         now = time.monotonic()
@@ -362,6 +411,9 @@ class VoiceOverlay:
                 proc.wait(timeout=0.3)
             with contextlib.suppress(Exception):
                 proc.kill()
+        if proc.stdout is not None:
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -528,17 +580,55 @@ class LiveConversation:
         self.overlay: VoiceOverlay | None = None
         self.display_user = ""
         self.display_gemini = ""
+        self._typed_echo: str | None = None
+        self._typed_echo_seen = ""
         self.paused = False
         self.pause_event: asyncio.Event | None = None
 
     # -- transcript ------------------------------------------------------- #
     def _publish(self) -> None:
         if self.overlay is not None and not self.paused:
-            self.overlay.transcript(self.display_user, self.display_gemini)
+            self.overlay.transcript(self.display_user, self.display_gemini, self.turns)
+
+    @staticmethod
+    def _norm_echo(text: str) -> str:
+        return "".join(ch for ch in str(text).casefold() if ch.isalnum())
+
+    def add_typed(self, text: str) -> None:
+        """Show a typed question immediately, before the server echoes it."""
+        text = str(text).strip()
+        if not text:
+            return
+        pending = self._norm_echo(text) or None
+        # The optimistic turn is the real message, not an echo: clear the
+        # suppression guard while recording it, then arm it for the server's
+        # input transcription if one arrives.
+        self._typed_echo = None
+        self._typed_echo_seen = ""
+        self._turn_closed = True
+        self.add_transcript("You", text)
+        self._turn_closed = True
+        self._typed_echo = pending
 
     def add_transcript(self, role: str, text: str) -> None:
         if not text:
             return
+        if role == "You" and self._typed_echo is not None:
+            # The typed question is already in the transcript. Swallow the
+            # server's input transcription of that same text if it arrives.
+            combined = self._typed_echo_seen + text
+            norm = self._norm_echo(combined)
+            pending = self._typed_echo
+            if pending.startswith(norm) or norm.startswith(pending):
+                self._typed_echo_seen = combined
+                if norm == pending or norm.startswith(pending):
+                    self._typed_echo = None
+                    self._typed_echo_seen = ""
+                return
+            # Different speech (for example a spoken barge-in): stop matching
+            # and record it as a new turn normally.
+            self._typed_echo = None
+            self._typed_echo_seen = ""
         new_turn = (
             not self.turns or self.turns[-1][0] != role or self._turn_closed
         )
@@ -559,6 +649,8 @@ class LiveConversation:
     def close_turn(self) -> None:
         self._turn_closed = True
         self.speaking = False
+        self._typed_echo = None
+        self._typed_echo_seen = ""
 
     # -- audio out -------------------------------------------------------- #
     def _pinned_output(self) -> str:
@@ -1679,7 +1771,7 @@ async def _set_paused(conv: LiveConversation, paused: bool) -> None:
     else:
         conv.audio_event.set()
         if conv.overlay is not None:
-            conv.overlay.transcript(conv.display_user, conv.display_gemini)
+            conv.overlay.transcript(conv.display_user, conv.display_gemini, conv.turns)
             conv.overlay.state("listening")
         log("Session resumed")
 
@@ -1690,6 +1782,36 @@ async def _pause_worker(conv: LiveConversation) -> None:
         await conv.pause_event.wait()
         conv.pause_event.clear()
         await _set_paused(conv, not conv.paused)
+
+
+async def _typed_worker(session, conv: LiveConversation, types) -> None:
+    """Handle typed questions and history requests coming from the HUD."""
+    overlay = conv.overlay
+    if overlay is None or overlay.events is None:
+        return
+    while True:
+        event = await overlay.events.get()
+        kind = event.get("type")
+        if kind == "history_request":
+            items = await asyncio.to_thread(load_history)
+            overlay.history(items)
+            continue
+        if kind != "send":
+            continue
+        text = str(event.get("text") or "").strip()
+        if not text:
+            continue
+        text = text[:8000]
+        if conv.paused:
+            await _set_paused(conv, False)
+        conv.add_typed(text)
+        # A typed question is a deliberate barge-in; cut the current answer.
+        with contextlib.suppress(Exception):
+            await conv.flush_player(clear_queue=True)
+        try:
+            await session.send_realtime_input(text=text)
+        except Exception as exc:  # noqa: BLE001
+            log(f"Typed input failed: {type(exc).__name__}: {str(exc)[:200]}")
 
 
 async def _converse(session, cfg: dict[str, str], stop_event: asyncio.Event, conv: LiveConversation, types) -> None:
@@ -1718,6 +1840,8 @@ async def _converse(session, cfg: dict[str, str], stop_event: asyncio.Event, con
     tasks.add(tool_task)
     if conv.pause_event is not None:
         tasks.add(asyncio.create_task(_pause_worker(conv)))
+    if conv.overlay is not None and conv.overlay.events is not None:
+        tasks.add(asyncio.create_task(_typed_worker(session, conv, types)))
     if stream:
         screen_task = asyncio.create_task(_pump_screen(session, conv, cfg, types, interval))
         tasks.add(screen_task)
@@ -1736,6 +1860,102 @@ async def _converse(session, cfg: dict[str, str], stop_event: asyncio.Event, con
                 if exc is not None:
                     raise exc
         raise RuntimeError("the audio stream ended unexpectedly")
+
+
+def _parse_transcript(text: str) -> tuple[str, list[list[str]]]:
+    """Parse one saved Markdown transcript into history turns."""
+    title = ""
+    turns: list[list[str]] = []
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line.strip():
+            if turns and turns[-1][1] and not turns[-1][1].endswith("\n"):
+                turns[-1][1] += "\n"
+            continue
+        if not title and line.startswith("#"):
+            heading = line.lstrip("#").strip()
+            for sep in ("—", " - "):
+                if sep in heading:
+                    heading = heading.split(sep, 1)[1].strip()
+                    break
+            title = heading
+            continue
+        matched = False
+        for prefix, role in (("**You:**", "You"), ("**Gemini:**", "Gemini")):
+            if line.startswith(prefix):
+                turns.append([role, line[len(prefix):].strip()])
+                matched = True
+                break
+        if matched:
+            continue
+        if turns:
+            body = turns[-1][1]
+            if body and not body.endswith("\n"):
+                body += "\n"
+            turns[-1][1] = body + line.strip()
+    cleaned = [[role, body.strip()] for role, body in turns if body.strip()]
+    return title, cleaned
+
+
+def load_history(limit: int = 18, budget: int = 320_000) -> list[dict]:
+    """Recent saved transcripts for the HUD history sheet.
+
+    Reads only transcript Markdown files in private/history; memory, logs,
+    config and live session files are never included.
+    """
+    items: list[dict] = []
+    if not HISTORY_DIR.exists():
+        return items
+    try:
+        files = sorted(
+            (
+                path
+                for path in HISTORY_DIR.glob("*.md")
+                if path.is_file()
+                and not path.is_symlink()
+                and not path.name.startswith(".")
+            ),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return items
+    used = 0
+    for path in files[:limit]:
+        try:
+            if path.stat().st_size > 200_000:
+                continue
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        title, turns = _parse_transcript(raw)
+        if not turns:
+            continue
+        trimmed: list[list[str]] = []
+        for role, body in turns[:120]:
+            if used >= budget:
+                break
+            body = body[:4000]
+            used += len(body)
+            trimmed.append([role, body])
+        if not trimmed:
+            continue
+        preview = ""
+        for role, body in trimmed:
+            if role == "You":
+                preview = " ".join(body.split())[:96]
+                break
+        items.append(
+            {
+                "id": path.stem,
+                "title": title or path.stem,
+                "preview": preview or "Conversation",
+                "turns": trimmed,
+            }
+        )
+        if used >= budget:
+            break
+    return items
 
 
 def save_transcript(conv: LiveConversation, cfg: dict[str, str], started_at: dt.datetime) -> Path | None:
@@ -1796,6 +2016,7 @@ async def run_session(cfg: dict[str, str]) -> int:
         overlay = conv.overlay
         if overlay.active:
             overlay.state("connecting")
+            overlay.history(load_history())
 
         from google import genai
         from google.genai import types

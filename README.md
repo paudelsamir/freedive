@@ -13,7 +13,7 @@ https://github.com/user-attachments/assets/24ab1b87-6c37-4c30-9cfd-cc8680999c1a
 
 ## Why Freedive
 
-- **One shortcut, a real conversation.** `Super + Alt + Space` starts or ends a live voice session with Gemini.
+- **One shortcut, a real conversation.** `Super + Alt + Space` (or `F12`) starts or ends a live voice session with Gemini.
 - **A HUD that stays out of the way.** Collapsed, it is a small outlined orb. Click it to expand into a compact transcript card with pause/play and stop controls. Click outside to collapse.
 - **Quiet, legible states.** A thin ring and tiny glyph for listening / paused / thinking, a five-bar equalizer while either side speaks, and no flashing or busy motion.
 - **Readable streaming.** Transcript text reveals smoothly and long answers scroll without jumping.
@@ -73,6 +73,7 @@ Bind the shortcuts in Hyprland (`~/.config/hypr/bindings.lua` for Omarchy):
 
 ```lua
 o.rebind("SUPER + ALT + SPACE", "Freedive voice chat (toggle)", "/home/USER/.local/bin/freedive toggle")
+o.bind("F12", "Freedive voice chat (toggle)", "/home/USER/.local/bin/freedive toggle")
 o.bind("SUPER + ALT + P", "Freedive voice chat (pause/resume)", "/home/USER/.local/bin/freedive pause")
 ```
 
